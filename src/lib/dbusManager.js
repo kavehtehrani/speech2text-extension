@@ -75,6 +75,10 @@ export class DBusManager {
       const Speech2TextProxy =
         Gio.DBusProxy.makeProxyWrapper(Speech2TextInterface);
 
+      // Release the previous proxy's subscriptions before dropping it: once the
+      // reference is gone nothing can disconnect them.
+      this.disconnectSignals();
+
       this.dbusProxy = new Speech2TextProxy(
         Gio.DBus.session,
         "org.gnome.Shell.Extensions.Speech2Text",
@@ -119,9 +123,16 @@ export class DBusManager {
     // Clear existing connections
     this.disconnectSignals();
 
+    // Each handler id belongs to the proxy it was connected on, so keep the
+    // two together. Disconnecting old ids from a NEW proxy silently did nothing:
+    // the old proxy stayed subscribed and every signal arrived twice, which
+    // typed the transcription twice after a service restart.
+    const proxy = this.dbusProxy;
+    const track = (id) => this.signalConnections.push({ proxy, id });
+
     // Connect to D-Bus signals
-    this.signalConnections.push(
-      this.dbusProxy.connectSignal(
+    track(
+      proxy.connectSignal(
         "RecordingStarted",
         (proxy, sender, [recordingId]) => {
           log.debug(`Recording started: ${recordingId}`);
@@ -130,8 +141,8 @@ export class DBusManager {
       )
     );
 
-    this.signalConnections.push(
-      this.dbusProxy.connectSignal(
+    track(
+      proxy.connectSignal(
         "RecordingStopped",
         (proxy, sender, [recordingId, reason]) => {
           log.debug(`Recording stopped: ${recordingId}, reason: ${reason}`);
@@ -140,8 +151,8 @@ export class DBusManager {
       )
     );
 
-    this.signalConnections.push(
-      this.dbusProxy.connectSignal(
+    track(
+      proxy.connectSignal(
         "TranscriptionReady",
         (proxy, sender, [recordingId, text]) => {
           log.debug(`Transcription ready: ${recordingId}, text: ${text}`);
@@ -150,8 +161,8 @@ export class DBusManager {
       )
     );
 
-    this.signalConnections.push(
-      this.dbusProxy.connectSignal(
+    track(
+      proxy.connectSignal(
         "RecordingError",
         (proxy, sender, [recordingId, errorMessage]) => {
           log.warn(`Recording error: ${recordingId}, error: ${errorMessage}`);
@@ -160,8 +171,8 @@ export class DBusManager {
       )
     );
 
-    this.signalConnections.push(
-      this.dbusProxy.connectSignal(
+    track(
+      proxy.connectSignal(
         "TextTyped",
         (proxy, sender, [text, success]) => {
           handlers.onTextTyped?.(text, success);
@@ -174,15 +185,11 @@ export class DBusManager {
   }
 
   disconnectSignals() {
-    this.signalConnections.forEach((connection) => {
-      if (this.dbusProxy && connection) {
-        try {
-          this.dbusProxy.disconnectSignal(connection);
-        } catch (error) {
-          log.debug(
-            `Signal connection ${connection} was already disconnected or invalid`
-          );
-        }
+    this.signalConnections.forEach(({ proxy, id }) => {
+      try {
+        proxy.disconnectSignal(id);
+      } catch (error) {
+        log.debug(`Signal connection ${id} was already disconnected or invalid`);
       }
     });
     this.signalConnections = [];
@@ -369,7 +376,9 @@ export class DBusManager {
       return true;
     } catch (e) {
       log.warn("D-Bus connection validation failed:", e.message);
-      // Connection is stale, need to reinitialize
+      // Connection is stale, need to reinitialize. Drop the subscriptions
+      // before the reference, for the same reason as in initialize().
+      this.disconnectSignals();
       this.isInitialized = false;
       this.dbusProxy = null;
       return false;
