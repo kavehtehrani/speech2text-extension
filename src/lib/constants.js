@@ -1,3 +1,9 @@
+// Panel indicator. "microphone-symbolic" is not in Adwaita or Yaru, so the icon
+// failed to load; this is the freedesktop name those themes ship.
+export const PANEL = {
+  ICON_NAME: "audio-input-microphone-symbolic",
+};
+
 // Constants for consistent styling and colors
 export const COLORS = {
   PRIMARY: "#ff8c00",
