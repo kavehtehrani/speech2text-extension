@@ -4,6 +4,16 @@ export const PANEL = {
   ICON_NAME: "audio-input-microphone-symbolic",
 };
 
+// Live microphone waveform in the recording dialog. The service sends one
+// level per 50 ms of audio, so 50 bars show the last 2.5 seconds.
+export const WAVEFORM = {
+  BAR_COUNT: 50,
+  BAR_WIDTH: 4,
+  BAR_SPACING: 3,
+  MIN_BAR_HEIGHT: 3,
+  MAX_BAR_HEIGHT: 48,
+};
+
 // Constants for consistent styling and colors
 export const COLORS = {
   PRIMARY: "#ff8c00",

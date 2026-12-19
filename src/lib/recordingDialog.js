@@ -7,6 +7,7 @@ import * as Config from "resource:///org/gnome/shell/misc/config.js";
 import { COLORS, STYLES } from "./constants.js";
 import { isWaylandCompositor } from "./compat.js";
 import { createHoverButton, createHorizontalBox } from "./uiUtils.js";
+import { Waveform } from "./waveform.js";
 import {
   cleanupChromeWidget,
   cleanupRecordingModal,
@@ -101,6 +102,8 @@ export class RecordingDialog {
 
     headerBox.add_child(this.recordingIcon);
     headerBox.add_child(this.recordingLabel);
+
+    this.waveform = new Waveform();
 
     // Progress bar container (larger and more prominent)
     this.progressContainer = new St.Widget({
@@ -207,6 +210,7 @@ export class RecordingDialog {
     this.container.add_child(headerBox);
     headerBox.set_x_align(Clutter.ActorAlign.CENTER);
 
+    this.container.add_child(this.waveform.actor);
     this.container.add_child(this.progressContainer);
     this.container.add_child(this.instructionLabel);
     this.container.add_child(this.stopButton);
@@ -270,8 +274,13 @@ export class RecordingDialog {
     `);
   }
 
+  showAudioLevel(level) {
+    this.waveform?.push(level);
+  }
+
   showProcessing() {
     log.debug("Showing processing state");
+    this.waveform?.stop();
 
     // Update the recording label to show processing
     if (this.recordingLabel) {
@@ -365,6 +374,7 @@ export class RecordingDialog {
     this.transcribedText = text;
 
     log.debug(`Showing preview with text: "${text}"`);
+    this.waveform?.stop();
 
     // Check if we're on Wayland
     const isWayland = isWaylandCompositor();
@@ -561,6 +571,7 @@ export class RecordingDialog {
 
   showError(message) {
     log.warn(`Showing error: ${message}`);
+    this.waveform?.stop();
 
     // Update the recording label to show error
     if (this.recordingLabel) {
@@ -690,6 +701,10 @@ export class RecordingDialog {
       log.debug("Modal already cleaned up");
       return;
     }
+
+    // Levels can still arrive after close (e.g. while a cancel is in flight)
+    // and must not touch the destroyed bars.
+    this.waveform?.stop();
 
     try {
       // Stop timer first

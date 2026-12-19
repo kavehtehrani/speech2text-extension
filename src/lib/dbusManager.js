@@ -56,6 +56,10 @@ const Speech2TextInterface = `
       <arg type="s" name="text" />
       <arg type="b" name="success" />
     </signal>
+    <signal name="AudioLevel">
+      <arg type="s" name="recording_id" />
+      <arg type="d" name="level" />
+    </signal>
   </interface>
 </node>`;
 
@@ -176,6 +180,17 @@ export class DBusManager {
         "TextTyped",
         (proxy, sender, [text, success]) => {
           handlers.onTextTyped?.(text, success);
+        }
+      )
+    );
+
+    // About 20 a second while recording, so no logging. Older services never
+    // send it; the waveform then just stays hidden.
+    track(
+      proxy.connectSignal(
+        "AudioLevel",
+        (proxy, sender, [recordingId, level]) => {
+          handlers.onAudioLevel?.(recordingId, level);
         }
       )
     );

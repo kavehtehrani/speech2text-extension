@@ -83,6 +83,9 @@ export default class Speech2TextExtension extends Extension {
       onRecordingStopped: whenReady((recordingId, reason) => {
         this.recordingController.handleRecordingStopped(recordingId, reason);
       }),
+      onAudioLevel: whenReady((recordingId, level) => {
+        this.recordingController.handleAudioLevel(recordingId, level);
+      }),
     });
   }
 

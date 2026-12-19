@@ -20,11 +20,16 @@ import whisper
 from dbus_next.aio import MessageBus
 from dbus_next.service import ServiceInterface, method, signal as dbus_signal
 
+from .audio_level import FULL_SCALE, LiveLevelReader, sum_of_squares
+
 BUS_NAME = "org.gnome.Shell.Extensions.Speech2Text"
 OBJECT_PATH = "/org/gnome/Shell/Extensions/Speech2Text"
 INTERFACE_NAME = "org.gnome.Shell.Extensions.Speech2Text"
 CPU_THREADS_ENV = "SPEECH2TEXT_CPU_THREADS"
 DEFAULT_CPU_THREADS = 4
+RECORDING_SAMPLE_RATE_HZ = 16000
+# How often the recording loop checks for a stop request and new audio levels.
+RECORDING_POLL_SECONDS = 0.05
 
 
 def _get_cpu_thread_count() -> int:
@@ -46,6 +51,8 @@ if TYPE_CHECKING:
     class ss: ...
     class sb: ...
     class bas: ...
+    class d: ...
+    class sd: ...
 
 
 class Speech2TextService(ServiceInterface):
@@ -202,15 +209,14 @@ class Speech2TextService(ServiceInterface):
                         # Unknown channel layout; treat as failure
                         return 0.0
 
-                    for s in samples:
-                        sumsq += float(s) * float(s)
+                    sumsq += sum_of_squares(samples)
                     total_samples += len(samples)
 
                 if total_samples == 0:
                     return 0.0
 
                 rms = math.sqrt(sumsq / total_samples)
-                return float(rms) / 32768.0
+                return float(rms) / FULL_SCALE
         except Exception:
             return 0.0
 
@@ -445,7 +451,7 @@ class Speech2TextService(ServiceInterface):
                 "-t",
                 str(max_duration),
                 "-ar",
-                "16000",
+                str(RECORDING_SAMPLE_RATE_HZ),
                 "-ac",
                 "1",
                 "-f",
@@ -483,6 +489,8 @@ class Speech2TextService(ServiceInterface):
                 f"Recording on {display_server}, minimum recording time: {min_recording_time}s",
             )
 
+            level_reader = LiveLevelReader(audio_file, RECORDING_SAMPLE_RATE_HZ)
+
             while process.poll() is None:
                 elapsed = time.time() - start_time
 
@@ -496,7 +504,10 @@ class Speech2TextService(ServiceInterface):
                         continue
                     break
 
-                time.sleep(0.1)
+                for level in level_reader.read_new_levels():
+                    self._emit_threadsafe(self.AudioLevel, recording_id, level)
+
+                time.sleep(RECORDING_POLL_SECONDS)
 
             if recording_info.get("stop_requested", False):
                 syslog.syslog(
@@ -861,6 +872,11 @@ class Speech2TextService(ServiceInterface):
     @dbus_signal()
     def TextTyped(self, text: "s", success: "b") -> "sb":
         return [text, success]
+
+    # Microphone level (0..1) for the live waveform, about every 50 ms while recording.
+    @dbus_signal()
+    def AudioLevel(self, recording_id: "s", level: "d") -> "sd":
+        return [recording_id, level]
 
     def shutdown(self):
         """Attempt graceful shutdown of active recordings."""
