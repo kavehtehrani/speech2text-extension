@@ -14,14 +14,18 @@ export default class Speech2TextExtension extends Extension {
     this.recordingController = null;
     this.serviceManager = null;
     this.keybindingManager = null;
+    this._enabled = false;
   }
 
-  async enable() {
+  // Synchronous on purpose. GNOME Shell does not await enable(), so anything
+  // built after an await could be built after disable() had already run,
+  // leaving a panel icon and keybinding behind on a disabled extension.
+  enable() {
     log.debug("Enabling Speech2Text extension (D-Bus version)");
+    this._enabled = true;
     this.settings = this.getSettings("org.gnome.shell.extensions.speech2text");
 
     this.serviceManager = new ServiceManager();
-    await this.serviceManager.initialize();
 
     this.uiManager = new UIManager(this);
     this.uiManager.initialize();
@@ -37,23 +41,48 @@ export default class Speech2TextExtension extends Extension {
 
     this._setupSignalHandlers();
 
+    // Connect in the background so the service still starts at login. Not
+    // fatal: every recording checks the service again before it starts.
+    this.serviceManager
+      .initialize()
+      .catch((e) => log.debug(`Service warm-up failed, will retry: ${e}`));
+
     log.debug("Extension enabled successfully");
   }
 
+  // True only while enabled and fully wired. Async paths re-check this after
+  // every await, because disable() can run in between.
+  _isReady() {
+    return Boolean(
+      this._enabled &&
+        this.settings &&
+        this.uiManager &&
+        this.serviceManager &&
+        this.recordingController
+    );
+  }
+
   _setupSignalHandlers() {
+    // Drop anything that arrives once disable() has started tearing down.
+    const whenReady =
+      (handler) =>
+      (...args) => {
+        if (this._isReady()) handler(...args);
+      };
+
     this.serviceManager.connectSignals({
-      onTranscriptionReady: (recordingId, text) => {
+      onTranscriptionReady: whenReady((recordingId, text) => {
         this.recordingController.handleTranscriptionReady(recordingId, text);
-      },
-      onRecordingError: (recordingId, errorMessage) => {
+      }),
+      onRecordingError: whenReady((recordingId, errorMessage) => {
         this.recordingController.handleRecordingError(
           recordingId,
           errorMessage
         );
-      },
-      onRecordingStopped: (recordingId, reason) => {
+      }),
+      onRecordingStopped: whenReady((recordingId, reason) => {
         this.recordingController.handleRecordingStopped(recordingId, reason);
-      },
+      }),
     });
   }
 
@@ -61,19 +90,14 @@ export default class Speech2TextExtension extends Extension {
     try {
       log.debug("=== TOGGLE RECORDING (D-Bus) ===");
 
-      if (!this.settings || !this.uiManager) {
-        log.debug(
-          "Extension state inconsistent, attempting comprehensive auto-recovery"
-        );
-        await this._performAutoRecovery();
-      }
-
-      if (!this.settings || !this.uiManager) {
-        console.error("Required components still missing after auto-recovery");
+      if (!this._isReady()) {
+        log.debug("Extension is not enabled, ignoring toggle");
         return;
       }
 
       const serviceStatus = await this.serviceManager.ensureServiceAvailable();
+      if (!this._isReady()) return;
+
       if (!serviceStatus.available) {
         this.uiManager.showServiceSetupDialog(
           serviceStatus.error || "Speech-to-text service is not available"
@@ -87,49 +111,12 @@ export default class Speech2TextExtension extends Extension {
     }
   }
 
-  async _performAutoRecovery() {
-    try {
-      log.debug("Attempting full extension state recovery");
-
-      if (!this.settings) {
-        this.settings = this.getSettings(
-          "org.gnome.shell.extensions.speech2text"
-        );
-      }
-
-      if (!this.uiManager) {
-        this.uiManager = new UIManager(this);
-      }
-
-      if (!this.serviceManager) {
-        this.serviceManager = new ServiceManager();
-      }
-
-      if (this.uiManager && this.serviceManager) {
-        if (this.recordingController) {
-          this.recordingController.cleanup();
-        }
-        this.recordingController = new RecordingController(
-          this.uiManager,
-          this.serviceManager
-        );
-      }
-
-      if (this.settings && !this.keybindingManager) {
-        this.keybindingManager = new KeybindingManager(this);
-      }
-
-      if (this.settings && this.uiManager) {
-        this._setupSignalHandlers();
-      }
-    } catch (recoveryError) {
-      console.error("Comprehensive auto-recovery failed:", recoveryError);
-      throw recoveryError;
-    }
-  }
-
   disable() {
     log.debug("Disabling Speech2Text extension (D-Bus version)");
+
+    // Cleared first so in-flight async work bails out instead of touching shell
+    // state on the way down.
+    this._enabled = false;
 
     // Clean up components in reverse order of initialization
     if (this.keybindingManager) {

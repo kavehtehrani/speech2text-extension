@@ -5,6 +5,9 @@ import { log, getServiceDir } from "./resourceUtils.js";
 export class ServiceManager {
   constructor() {
     this.dbusManager = null;
+    // enable() is synchronous, so signal handlers arrive before the D-Bus
+    // manager exists. They are kept here and connected once it initializes.
+    this._pendingHandlers = null;
   }
 
   _hasInstallerMarker() {
@@ -33,7 +36,16 @@ export class ServiceManager {
 
     if (!this.dbusManager.isInitialized) {
       log.debug("D-Bus manager not initialized, initializing...");
-      const initialized = await this.dbusManager.initialize();
+      const dbusManager = this.dbusManager;
+      const initialized = await dbusManager.initialize();
+      // destroy() ran while we waited (the extension was disabled).
+      if (this.dbusManager !== dbusManager) {
+        return false;
+      }
+      if (initialized && this._pendingHandlers) {
+        dbusManager.connectSignals(this._pendingHandlers);
+        this._pendingHandlers = null;
+      }
       if (!initialized) {
         log.warn("Failed to initialize D-Bus manager");
         return false;
@@ -84,8 +96,8 @@ export class ServiceManager {
   }
 
   connectSignals(handlers) {
-    if (!this.dbusManager) {
-      console.error("D-Bus manager not available for signal connection");
+    if (!this.dbusManager?.isInitialized) {
+      this._pendingHandlers = handlers;
       return;
     }
 
@@ -121,5 +133,6 @@ export class ServiceManager {
         this.dbusManager = null;
       }
     }
+    this._pendingHandlers = null;
   }
 }

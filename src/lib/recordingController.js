@@ -8,6 +8,7 @@ export class RecordingController {
     this.uiManager = uiManager;
     this.serviceManager = serviceManager;
     this.recordingStateManager = null;
+    this._previewDialog = null;
   }
 
   initialize() {
@@ -22,6 +23,13 @@ export class RecordingController {
     // Service readiness is handled by the extension entrypoint (single source of truth).
     // Here we only ensure our local state manager exists.
     if (!this.recordingStateManager) this.initialize();
+
+    // A second press while the first is still starting would otherwise be
+    // refused by startRecording() and reported as a failed start.
+    if (this.recordingStateManager.isStarting()) {
+      log.debug("Recording is still starting, ignoring toggle");
+      return;
+    }
 
     // Now handle the actual recording toggle
     if (this.recordingStateManager.isRecording()) {
@@ -205,11 +213,8 @@ export class RecordingController {
       0 // No duration for preview-only
     );
 
-    // First open the dialog, then show preview
     log.debug("Opening preview dialog");
-    previewDialog.open();
-    log.debug("Showing preview in opened dialog");
-    previewDialog.showPreview(text);
+    this._presentPreview(previewDialog, text);
   }
 
   _showCopyOnlyPreviewDialog(text) {
@@ -223,8 +228,26 @@ export class RecordingController {
       0,
       { allowInsert: false }
     );
-    previewDialog.open();
-    previewDialog.showPreview(text);
+    this._presentPreview(previewDialog, text);
+  }
+
+  // One preview at a time, kept so cleanup() can close it. A preview left open
+  // across disable (a screen lock does that) keeps its fullscreen overlay
+  // swallowing input with nothing left alive to close it.
+  _presentPreview(dialog, text) {
+    this._closePreview();
+    this._previewDialog = dialog;
+    dialog.open();
+    dialog.showPreview(text);
+  }
+
+  _closePreview() {
+    try {
+      this._previewDialog?.close();
+    } catch (e) {
+      log.debug(`Error closing preview dialog: ${e.message}`);
+    }
+    this._previewDialog = null;
   }
 
   async _typeText(text) {
@@ -272,6 +295,8 @@ export class RecordingController {
   }
 
   cleanup() {
+    this._closePreview();
+
     if (this.recordingStateManager) {
       log.debug("Cleaning up recording state manager");
       this.recordingStateManager.cleanup();
