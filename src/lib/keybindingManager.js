@@ -15,22 +15,24 @@ export class KeybindingManager {
 
     // Get shortcut from settings
     let shortcuts = this.extensionCore.settings.get_strv("toggle-recording");
-    if (shortcuts.length > 0) {
-      this.currentKeybinding = shortcuts[0];
-    } else {
-      // Use a much safer shortcut that doesn't conflict with system shortcuts
-      // Avoid Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP), and workspace navigation shortcuts
-      this.currentKeybinding = "<Super><Alt>r";
-      this.extensionCore.settings.set_strv("toggle-recording", [
-        this.currentKeybinding,
-      ]);
-    }
 
-    // Register keybinding
+    // An empty list means the user removed the shortcut in settings, so leave it
+    // unbound. Writing a default back here undid that removal on the next
+    // enable. A first run never lands here: get_strv returns the schema default
+    // until the key is explicitly written.
+    if (shortcuts.length === 0) {
+      this.currentKeybinding = null;
+      log.debug("No shortcut configured, keybinding not registered");
+      return;
+    }
+    this.currentKeybinding = shortcuts[0];
+
+    // IGNORE_AUTOREPEAT: holding the shortcut otherwise fires this handler on
+    // every key repeat, and each call tried to start another recording.
     Main.wm.addKeybinding(
       "toggle-recording",
       this.extensionCore.settings,
-      Meta.KeyBindingFlags.NONE,
+      Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
       Shell.ActionMode.NORMAL,
       () => {
         log.debug("Keyboard shortcut triggered");

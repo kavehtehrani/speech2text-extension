@@ -326,10 +326,15 @@ export class RecordingDialog {
       if (this.startTime) {
         this.updateTimeDisplay();
 
-        // Continue the timer
-        return this.elapsedTime < this.maxDuration;
+        if (this.elapsedTime < this.maxDuration) {
+          return GLib.SOURCE_CONTINUE;
+        }
       }
-      return false; // Stop the timer
+      // GLib destroys the source once we return SOURCE_REMOVE. Forget its id so
+      // stopTimer() does not remove a dead source, which logged a GLib-CRITICAL
+      // on every recording that ran to its full duration.
+      this.timerInterval = null;
+      return GLib.SOURCE_REMOVE;
     });
   }
 

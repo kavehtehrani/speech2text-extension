@@ -10,6 +10,10 @@ export class RecordingStateManager {
     this.currentRecordingId = null;
     this.recordingDialog = null;
     this.isCancelled = false; // Flag to track if recording was cancelled
+    // Set synchronously before the first await in startRecording. Without it,
+    // currentRecordingId stays null during the D-Bus round trips, so a second
+    // press started a second service recording that nothing could stop.
+    this._startPending = false;
   }
 
   // Method to update dbusManager reference when extension recreates it
@@ -17,12 +21,17 @@ export class RecordingStateManager {
     this.dbusManager = dbusManager;
   }
 
+  isStarting() {
+    return this._startPending;
+  }
+
   async startRecording(settings) {
-    if (this.currentRecordingId) {
+    if (this.currentRecordingId || this._startPending) {
       log.debug("Recording already in progress");
       return false;
     }
 
+    this._startPending = true;
     try {
       // Reset cancellation flag for new recording
       this.isCancelled = false;
@@ -90,7 +99,29 @@ export class RecordingStateManager {
       console.error(`Error starting recording: ${e}`);
       this.updateIcon(false);
       return false;
+    } finally {
+      // Cleared on every exit, including the early returns, or one failed start
+      // would block recording until the extension is re-enabled.
+      this._startPending = false;
     }
+  }
+
+  // The service can emit a late error or completion for a recording the
+  // extension already abandoned (a cancelled recording reports an error about
+  // 1.5s later). Applied to the current recording, that orphans it with the
+  // microphone still open. When nothing is live the signal is still delivered,
+  // because a failure reported before startRecording() returns is genuine.
+  _isStaleSignal(recordingId, context) {
+    if (!recordingId || !this.currentRecordingId) {
+      return false;
+    }
+    if (recordingId === this.currentRecordingId) {
+      return false;
+    }
+    log.debug(
+      `Ignoring stale ${context} for ${recordingId}; current recording is ${this.currentRecordingId}`
+    );
+    return true;
   }
 
   async stopRecording() {
@@ -121,6 +152,10 @@ export class RecordingStateManager {
     log.debug(`Current Recording ID: ${this.currentRecordingId}`);
     log.debug(`Dialog exists: ${!!this.recordingDialog}`);
     log.debug(`Is cancelled: ${this.isCancelled}`);
+
+    if (this._isStaleSignal(recordingId, "completion")) {
+      return false;
+    }
 
     // If the recording was cancelled, ignore the completion
     if (this.isCancelled) {
@@ -208,6 +243,10 @@ export class RecordingStateManager {
     log.debug(`Dialog exists: ${!!this.recordingDialog}`);
     log.debug(`Is cancelled: ${this.isCancelled}`);
 
+    if (this._isStaleSignal(recordingId, "transcription")) {
+      return { action: "ignored", text: null };
+    }
+
     // If the recording was cancelled, ignore the transcription
     if (this.isCancelled) {
       log.debug("Recording was cancelled - ignoring transcription");
@@ -254,6 +293,9 @@ export class RecordingStateManager {
         log.debug("Using existing dialog for preview");
         this.recordingDialog.showPreview(text);
         this.currentRecordingId = null;
+        // Every other exit resets the icon; without this, a recording that hit
+        // its max duration left the panel icon lit until the next recording.
+        this.updateIcon(false);
         return { action: "preview", text };
       } else {
         log.debug("No dialog available, need to create preview dialog");
@@ -280,6 +322,10 @@ export class RecordingStateManager {
     log.debug(`Current Recording ID: ${this.currentRecordingId}`);
     log.warn(`Error: ${errorMessage}`);
     log.debug(`Is cancelled: ${this.isCancelled}`);
+
+    if (this._isStaleSignal(recordingId, "error")) {
+      return;
+    }
 
     // If the recording was cancelled, ignore the error
     if (this.isCancelled) {
@@ -308,6 +354,7 @@ export class RecordingStateManager {
     // Reset all state
     this.currentRecordingId = null;
     this.isCancelled = false;
+    this._startPending = false;
 
     // Clean up dialog with error handling
     if (this.recordingDialog) {

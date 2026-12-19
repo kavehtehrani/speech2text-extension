@@ -9,6 +9,7 @@ import { SettingsDialog } from "./settingsDialog.js";
 import { ServiceSetupDialog } from "./setupDialog.js";
 import { ShortcutCapture } from "./shortcutCapture.js";
 import { log } from "./resourceUtils.js";
+import { PANEL } from "./constants.js";
 
 export class UIManager {
   constructor(extensionCore) {
@@ -17,6 +18,13 @@ export class UIManager {
     this.iconWidget = null;
     this.processingLabel = null;
     this.settingsDialog = null;
+    // Everything below can be on screen when the extension is disabled (a screen
+    // lock does that). Dialogs add a fullscreen reactive overlay, so one left
+    // behind swallows all input with nothing alive to close it, and a leftover
+    // notification would call back into torn-down code when clicked.
+    this.setupDialog = null;
+    this.shortcutCapture = null;
+    this._notifications = new Set();
   }
 
   initialize() {
@@ -30,7 +38,7 @@ export class UIManager {
 
     // Set up the icon
     this.iconWidget = new St.Icon({
-      icon_name: "microphone-symbolic",
+      icon_name: PANEL.ICON_NAME,
       style_class: "system-status-icon",
     });
     iconBox.add_child(this.iconWidget);
@@ -130,11 +138,9 @@ export class UIManager {
   }
 
   showServiceSetupDialog(errorMessage) {
-    const setupDialog = new ServiceSetupDialog(
-      this.extensionCore,
-      errorMessage
-    );
-    setupDialog.show();
+    this.setupDialog?.close();
+    this.setupDialog = new ServiceSetupDialog(this.extensionCore, errorMessage);
+    this.setupDialog.show();
   }
 
   notify(title, message) {
@@ -159,7 +165,7 @@ export class UIManager {
         source,
         title,
         body: message,
-        iconName: "microphone-symbolic",
+        iconName: PANEL.ICON_NAME,
         urgency: MessageTray.Urgency?.NORMAL ?? undefined,
       });
 
@@ -185,6 +191,10 @@ export class UIManager {
         }
       }
 
+      this._notifications.add(notification);
+      notification.connect("destroy", () =>
+        this._notifications.delete(notification)
+      );
       source.addNotification?.(notification);
     } catch (e) {
       console.error("Failed to show actionable notification:", e);
@@ -193,17 +203,33 @@ export class UIManager {
   }
 
   captureNewShortcut(callback) {
-    const shortcutCapture = new ShortcutCapture();
-    shortcutCapture.capture(callback);
+    this.shortcutCapture?.cleanup();
+    this.shortcutCapture = new ShortcutCapture();
+    this.shortcutCapture.capture(callback);
+  }
+
+  // One failure must not stop the rest of cleanup(), above all the panel icon.
+  _closeQuietly(what, closeFn) {
+    try {
+      closeFn();
+    } catch (error) {
+      log.debug(`Error closing ${what}: ${error.message}`);
+    }
   }
 
   cleanup() {
-    // Close settings dialog
-    if (this.settingsDialog) {
-      log.debug("Closing settings dialog");
-      this.settingsDialog.close();
-      this.settingsDialog = null;
+    log.debug("Closing dialogs and notifications");
+    this._closeQuietly("settings dialog", () => this.settingsDialog?.close());
+    this.settingsDialog = null;
+    this._closeQuietly("setup dialog", () => this.setupDialog?.close());
+    this.setupDialog = null;
+    this._closeQuietly("shortcut capture", () => this.shortcutCapture?.cleanup());
+    this.shortcutCapture = null;
+    // Ours only: the system source is shared with the rest of the shell.
+    for (const notification of [...this._notifications]) {
+      this._closeQuietly("notification", () => notification.destroy());
     }
+    this._notifications.clear();
 
     // Clean up panel icon first (CRITICAL for avoiding conflicts)
     try {
