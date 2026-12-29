@@ -172,6 +172,7 @@ Signals:
 - `TranscriptionReady(recording_id, text)`
 - `RecordingError(recording_id, error_message)`
 - `TextTyped(text, success)`
+- `AudioLevel(recording_id, level)`: microphone level from 0 to 1, about every 50 ms while recording
 
 ## Requirements
 

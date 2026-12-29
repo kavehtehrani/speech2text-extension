@@ -93,6 +93,10 @@ export class RecordingController {
     }
   }
 
+  handleAudioLevel(recordingId, level) {
+    this.recordingStateManager?.handleAudioLevel(recordingId, level);
+  }
+
   handleRecordingStopped(recordingId, reason) {
     if (!this.recordingStateManager) {
       log.debug("Recording state manager not initialized");

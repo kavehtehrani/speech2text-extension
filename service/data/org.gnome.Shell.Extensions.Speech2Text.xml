@@ -65,5 +65,10 @@
       <arg type="s" name="text" />
       <arg type="b" name="success" />
     </signal>
+
+    <signal name="AudioLevel">
+      <arg type="s" name="recording_id" />
+      <arg type="d" name="level" />
+    </signal>
   </interface>
 </node> 

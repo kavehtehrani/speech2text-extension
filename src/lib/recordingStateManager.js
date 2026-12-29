@@ -124,6 +124,13 @@ export class RecordingStateManager {
     return true;
   }
 
+  // Arrives about 20 times a second while recording, so it stays quiet: a
+  // level for any recording but the live one is dropped without logging.
+  handleAudioLevel(recordingId, level) {
+    if (!recordingId || recordingId !== this.currentRecordingId) return;
+    this.recordingDialog?.showAudioLevel(level);
+  }
+
   async stopRecording() {
     if (!this.currentRecordingId) {
       log.debug("No recording to stop");
