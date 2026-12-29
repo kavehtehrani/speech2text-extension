@@ -1,0 +1,16 @@
+# Exact dependency pins for the Speech2Text D-Bus service.
+#
+# Two other places must match this file (CI checks it):
+#   - service/pyproject.toml       [project] dependencies
+#   - service/install-service.sh   SERVICE_PINS, which is what the installer
+#                                  actually installs (the service itself goes
+#                                  in with --no-deps)
+#
+# torch 2.16.0 ships wheels for Python 3.11 to 3.15, which sets the supported
+# range. The installer's CPU path gets the "+cpu" build of the same version.
+#
+# BEGIN speech2text-service-pins
+dbus-fast==5.2.0
+openai-whisper==20250625
+torch==2.16.0
+# END speech2text-service-pins

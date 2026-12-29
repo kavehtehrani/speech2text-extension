@@ -12,7 +12,7 @@ SERVICE_INSTALLER = service/install-service.sh
 # Example: make install-service PYTHON=python3.12
 PYTHON ?=
 
-.PHONY: help install compile-schemas install-service clean clean-service package status verify-schema
+.PHONY: help install compile-schemas install-service clean clean-service package status verify-schema test
 
 # Default target
 help:
@@ -30,6 +30,7 @@ help:
 	@echo "  compile-schemas - Compile GSettings schemas only"
 	@echo "  install-service - Install the D-Bus service (supports PYTHON=... override)"
 	@echo "  verify-schema   - Verify schema is properly installed"
+	@echo "  test            - Run the service tests and the consistency checks CI runs"
 	@echo "  package         - Create distribution package (development only)"
 	@echo ""
 	@echo "Usage: make <target>"
@@ -286,4 +287,23 @@ verify-schema:
 		echo "   ℹ️  Schema will be loaded by GNOME Shell when extension is enabled"; \
 	else \
 		echo "   ❌ Schema not compiled"; \
-	fi 
+	fi
+
+# Runs what CI runs, minus shellcheck and installing anything.
+test:
+	@echo "🧪 Syntax-checking extension modules..."
+	@find src -name '*.js' -print0 | xargs -0 -n1 node --check
+	@echo "🧪 Compiling schema..."
+	@glib-compile-schemas --strict --dry-run src/schemas
+	@echo "🧪 Byte-compiling service..."
+	@python3 -m compileall -q service/src/gnome_speech2text_service
+	@echo "🧪 Running service tests..."
+	@cd service && python3 -m pytest tests -q
+	@echo "🧪 Checking D-Bus interface definitions agree..."
+	@python3 .github/scripts/check_dbus_interface.py
+	@echo "🧪 Checking dependency pins agree..."
+	@python3 .github/scripts/check_pins.py
+	@echo "🧪 Checking shell scripts..."
+	@bash -n service/install-service.sh
+	@bash -n debug-crash.sh
+	@echo "✅ All checks passed"

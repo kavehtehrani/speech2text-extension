@@ -14,22 +14,50 @@ import uuid
 import wave
 from array import array
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
-import whisper
-from dbus_next.aio import MessageBus
-from dbus_next.service import ServiceInterface, method, signal as dbus_signal
+# whisper is imported lazily inside _load_whisper_model: importing it here
+# pulls in torch, which adds seconds to service startup and made the whisper
+# entry in the dependency check unreachable (the process died first).
+from dbus_fast.aio import MessageBus
+from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
 from .audio_level import FULL_SCALE, LiveLevelReader, sum_of_squares
 
 BUS_NAME = "org.gnome.Shell.Extensions.Speech2Text"
 OBJECT_PATH = "/org/gnome/Shell/Extensions/Speech2Text"
 INTERFACE_NAME = "org.gnome.Shell.Extensions.Speech2Text"
-CPU_THREADS_ENV = "SPEECH2TEXT_CPU_THREADS"
-DEFAULT_CPU_THREADS = 4
 RECORDING_SAMPLE_RATE_HZ = 16000
 # How often the recording loop checks for a stop request and new audio levels.
 RECORDING_POLL_SECONDS = 0.05
+
+# ffmpeg process lifecycle (seconds).
+FFMPEG_GRACEFUL_QUIT_TIMEOUT = 2.0
+FFMPEG_SIGINT_TIMEOUT = 2.0
+FFMPEG_TERM_TIMEOUT = 1.0
+# Extra time past the requested duration before the recording loop gives up on
+# ffmpeg exiting by itself. Without a deadline a wedged ffmpeg keeps the
+# microphone open and the recording never resolves.
+FFMPEG_DEADLINE_GRACE = 10.0
+# How long to wait after spawning ffmpeg before checking it did not exit at once.
+FFMPEG_STARTUP_CHECK_SECONDS = 0.1
+# Bounds for the duration the extension asks for (seconds).
+MIN_RECORDING_DURATION = 1
+MAX_RECORDING_DURATION = 300
+# Pause after ffmpeg exits so its final writes reach the file before it is checked.
+FFMPEG_FLUSH_SETTLE_SECONDS = 0.3
+# The finished WAV must exceed this size (a bare header is 44 bytes) to count as audio.
+MIN_AUDIO_FILE_BYTES = 100
+AUDIO_VALIDATION_ATTEMPTS = 5
+AUDIO_VALIDATION_RETRY_SECONDS = 0.2
+# Normalized RMS below this is treated as a silent (or muted) microphone.
+SILENCE_RMS_THRESHOLD = 0.001
+# Shortest recording that is worth transcribing. A stop arriving sooner is
+# honoured only after this much audio has been captured.
+MIN_RECORDING_TIME = 2.0
+
+CPU_THREADS_ENV = "SPEECH2TEXT_CPU_THREADS"
+DEFAULT_CPU_THREADS = 4
 
 
 def _get_cpu_thread_count() -> int:
@@ -43,7 +71,7 @@ def _get_cpu_thread_count() -> int:
 
 
 if TYPE_CHECKING:
-    # dbus-next uses D-Bus type signature strings in annotations like: param: 's' -> 'b'
+    # dbus-fast uses D-Bus type signature strings in annotations like: param: 's' -> 'b'
     # Static type checkers may flag these as undefined forward references; define them for typing only.
     class i: ...
     class b: ...
@@ -56,7 +84,7 @@ if TYPE_CHECKING:
 
 
 class Speech2TextService(ServiceInterface):
-    """D-Bus service for speech-to-text functionality (dbus-next/asyncio)."""
+    """D-Bus service for speech-to-text functionality (dbus-fast/asyncio)."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         super().__init__(INTERFACE_NAME)
@@ -69,6 +97,15 @@ class Speech2TextService(ServiceInterface):
         self.whisper_device = "cpu"  # "cpu" or "gpu" (maps to whisper device "cpu"/"cuda")
         self.dependencies_checked = False
         self.missing_deps = []
+
+        # Serializes Whisper model loading and transcription. Two worker threads
+        # loading concurrently would each pull a multi-GB model into memory, and
+        # openai-whisper attaches per-decode hooks to the model instance, so
+        # transcribing from two threads at once corrupts both results.
+        self._model_lock = threading.RLock()
+        # (model_name, device) actually loaded, so a config change during an
+        # in-flight load cannot leave a stale model in place.
+        self._loaded_model_key = None
 
         # Initialize syslog for proper journalctl logging
         syslog.openlog("speech2text-extension-service", syslog.LOG_PID, syslog.LOG_USER)
@@ -117,24 +154,39 @@ class Speech2TextService(ServiceInterface):
             pass
         fn(*args)
 
+    def _apply_cpu_threads(self):
+        """Tell torch how many CPU threads it may use (avoids oversubscribing VMs)."""
+        try:
+            import torch  # type: ignore
+
+            threads = _get_cpu_thread_count()
+            torch.set_num_threads(threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                # Only settable once per process, before any parallel work runs.
+                pass
+            syslog.syslog(syslog.LOG_INFO, f"Configured PyTorch CPU threads: {threads}")
+            return threads
+        except Exception:
+            # torch may not be importable yet; that is not fatal here.
+            return None
+
     def _load_whisper_model(self):
         """Lazy load Whisper model using configured model/device."""
-        if self.whisper_model is None:
+        with self._model_lock:
+            wanted = (self.whisper_model_name, self.whisper_device)
+            if self.whisper_model is not None and self._loaded_model_key == wanted:
+                return self.whisper_model
+
+            # Either nothing is loaded, or the configuration changed while a load
+            # was in flight. Drop whatever is there rather than trusting it.
+            self.whisper_model = None
+            self._loaded_model_key = None
+
             try:
                 # Avoid oversubscribing CPU threads (especially important in VMs)
-                try:
-                    import torch  # type: ignore
-
-                    cpu_threads = _get_cpu_thread_count()
-                    torch.set_num_threads(cpu_threads)
-                    torch.set_num_interop_threads(1)
-                    syslog.syslog(
-                        syslog.LOG_INFO,
-                        f"Configured PyTorch CPU threads: {cpu_threads}",
-                    )
-                except Exception:
-                    # If torch isn't available yet for any reason, don't fail here.
-                    pass
+                self._apply_cpu_threads()
 
                 print("Loading Whisper model...")
                 whisper_device = "cpu" if self.whisper_device == "cpu" else "cuda"
@@ -156,9 +208,12 @@ class Speech2TextService(ServiceInterface):
                     syslog.LOG_INFO,
                     f"Loading Whisper model: {self.whisper_model_name} ({self.whisper_device})",
                 )
+                import whisper  # noqa: PLC0415 (imported lazily: pulls in torch)
+
                 self.whisper_model = whisper.load_model(
                     self.whisper_model_name, device=whisper_device
                 )
+                self._loaded_model_key = wanted
                 print(
                     f"Whisper model loaded successfully: {self.whisper_model_name} ({self.whisper_device})"
                 )
@@ -166,9 +221,9 @@ class Speech2TextService(ServiceInterface):
             except Exception as e:
                 print(f"Failed to load Whisper model: {e}")
                 raise e
-        return self.whisper_model
+            return self.whisper_model
 
-    def _wav_rms_normalized(self, wav_path: str) -> float:
+    def _wav_rms_normalized(self, wav_path: str) -> Optional[float]:
         """
         Compute RMS of a PCM WAV file (normalized 0..1).
         Uses only the stdlib to avoid extra dependencies.
@@ -217,13 +272,20 @@ class Speech2TextService(ServiceInterface):
 
                 rms = math.sqrt(sumsq / total_samples)
                 return float(rms) / FULL_SCALE
-        except Exception:
-            return 0.0
+        except Exception as e:
+            # None means "could not analyze", which is not the same thing as
+            # silence. Reporting a decode failure as an empty microphone sent
+            # users looking at their audio setup instead of the real problem.
+            syslog.syslog(syslog.LOG_WARNING, f"Could not analyze audio level for {wav_path}: {e}")
+            return None
 
     def _check_dependencies(self):
         """Check if all required dependencies are available."""
-        if self.dependencies_checked:
-            return len(self.missing_deps) == 0, self.missing_deps
+        # Only a successful check is cached. Caching a failure meant that
+        # installing the missing tool still reported it missing until the service
+        # was restarted, which is exactly when a user retries.
+        if self.dependencies_checked and not self.missing_deps:
+            return True, []
 
         missing = []
 
@@ -359,12 +421,84 @@ class Speech2TextService(ServiceInterface):
             return False
 
         try:
-            # Use xdotool for typing (works on both X11 and XWayland)
-            subprocess.run(["xdotool", "type", "--delay", "10", text], check=True)
+            # Use xdotool for typing (works on both X11 and XWayland).
+            # "--" terminates option parsing: Whisper often produces dialogue
+            # style text beginning with a dash, which xdotool would otherwise
+            # read as its own options and refuse to type.
+            subprocess.run(["xdotool", "type", "--delay", "10", "--", text], check=True)
             return True
         except Exception as e:
             print(f"Error typing text: {e}")
             return False
+
+    @staticmethod
+    def _is_cancelled(recording_info):
+        """True once CancelRecording has claimed this recording.
+
+        The worker thread holds its own reference to recording_info, so it can
+        still read the cancelled status after CancelRecording has removed the
+        entry from active_recordings.
+        """
+        if not recording_info:
+            return False
+        return recording_info.get("status") == "cancelled"
+
+    @staticmethod
+    def _read_stderr(stderr_file):
+        """Read whatever ffmpeg wrote to its stderr temp file."""
+        if not stderr_file:
+            return ""
+        try:
+            stderr_file.seek(0)
+            return stderr_file.read()
+        except (ValueError, OSError):
+            return ""
+
+    @staticmethod
+    def _terminate_ffmpeg(process, graceful=True):
+        """Stop an ffmpeg process, escalating until it is gone, and reap it.
+
+        This is the single escalation ladder for the whole service. Every exit
+        path must reap the child, otherwise killing it leaves a zombie behind.
+        """
+        if not process or process.poll() is not None:
+            return
+        try:
+            if graceful:
+                try:
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.write("q\n")
+                        process.stdin.flush()
+                        process.stdin.close()
+                        process.wait(timeout=FFMPEG_GRACEFUL_QUIT_TIMEOUT)
+                        return
+                except (subprocess.TimeoutExpired, BrokenPipeError, OSError, ValueError):
+                    pass
+
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=FFMPEG_SIGINT_TIMEOUT)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
+            process.terminate()
+            try:
+                process.wait(timeout=FFMPEG_TERM_TIMEOUT)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
+            process.kill()
+            try:
+                process.wait(timeout=FFMPEG_TERM_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                syslog.syslog(
+                    syslog.LOG_ERR,
+                    f"FFmpeg pid {process.pid} survived SIGKILL and could not be reaped",
+                )
+        except Exception as e:
+            syslog.syslog(syslog.LOG_ERR, f"Error terminating FFmpeg: {e}")
 
     def _cleanup_recording(self, recording_id):
         """Clean up recording resources and remove from active recordings."""
@@ -374,25 +508,15 @@ class Speech2TextService(ServiceInterface):
                 # Stop any running process
                 process = recording_info.get("process")
                 if process and process.poll() is None:
-                    try:
-                        print(f"Cleaning up running process for recording {recording_id}")
-                        process.send_signal(signal.SIGINT)
-                        time.sleep(0.2)
-                        if process.poll() is None:
-                            process.terminate()
-                            time.sleep(0.2)
-                        if process.poll() is None:
-                            process.kill()
-                            time.sleep(0.1)
+                    print(f"Cleaning up running process for recording {recording_id}")
+                    self._terminate_ffmpeg(process, graceful=False)
 
-                        # Final check with system kill
-                        if process.poll() is None:
-                            try:
-                                subprocess.run(["kill", "-9", str(process.pid)], check=False)
-                            except Exception:
-                                pass
-                    except Exception as e:
-                        print(f"Error cleaning up process: {e}")
+                stderr_file = recording_info.get("stderr_file")
+                if stderr_file:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
 
                 # Clean up audio file if it exists
                 audio_file = recording_info.get("audio_file")
@@ -459,21 +583,37 @@ class Speech2TextService(ServiceInterface):
                 audio_file,
             ]
 
+            # stderr goes to a temp file, not a pipe. Nothing drains a pipe
+            # while ffmpeg runs, so a chatty ffmpeg (a device disappearing
+            # mid-recording, for instance) fills the ~64KB buffer, blocks on
+            # write and never reaches its -t deadline. stdout is unused: the wav
+            # is written to audio_file.
+            stderr_file = tempfile.TemporaryFile(mode="w+")
+            recording_info["stderr_file"] = stderr_file
             process = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                stdout=subprocess.DEVNULL,
                 text=True,
             )
             recording_info["process"] = process
             syslog.syslog(syslog.LOG_INFO, f"FFmpeg process started with PID: {process.pid}")
             syslog.syslog(syslog.LOG_INFO, f"FFmpeg command: {' '.join(cmd)}")
 
+            # A cancel can land between creating the entry and spawning ffmpeg.
+            if self._is_cancelled(recording_info):
+                syslog.syslog(
+                    syslog.LOG_INFO,
+                    f"Recording {recording_id} cancelled during startup, terminating FFmpeg",
+                )
+                self._terminate_ffmpeg(process, graceful=False)
+                return
+
             # Check if process started successfully
-            time.sleep(0.1)
+            time.sleep(FFMPEG_STARTUP_CHECK_SECONDS)
             if process.poll() is not None:
-                stderr_output = process.stderr.read() if process.stderr else "No stderr available"
+                stderr_output = self._read_stderr(stderr_file) or "No stderr available"
                 syslog.syslog(
                     syslog.LOG_ERR,
                     f"FFmpeg process failed immediately with return code: {process.returncode}",
@@ -483,7 +623,7 @@ class Speech2TextService(ServiceInterface):
 
             # Wait for process or manual stop
             start_time = time.time()
-            min_recording_time = 2.0
+            min_recording_time = MIN_RECORDING_TIME
             syslog.syslog(
                 syslog.LOG_INFO,
                 f"Recording on {display_server}, minimum recording time: {min_recording_time}s",
@@ -491,8 +631,16 @@ class Speech2TextService(ServiceInterface):
 
             level_reader = LiveLevelReader(audio_file, RECORDING_SAMPLE_RATE_HZ)
 
+            # ffmpeg should exit by itself at -t max_duration; the deadline only
+            # catches the case where it does not.
+            deadline = start_time + max_duration + FFMPEG_DEADLINE_GRACE
+            timed_out = False
+
             while process.poll() is None:
                 elapsed = time.time() - start_time
+
+                if self._is_cancelled(recording_info):
+                    break
 
                 if recording_info.get("stop_requested", False):
                     if elapsed < min_recording_time:
@@ -500,8 +648,17 @@ class Speech2TextService(ServiceInterface):
                             syslog.LOG_INFO,
                             f"Delaying stop request ({elapsed:.1f}s < {min_recording_time}s)",
                         )
-                        time.sleep(0.1)
+                        time.sleep(RECORDING_POLL_SECONDS)
                         continue
+                    break
+
+                if time.time() > deadline:
+                    timed_out = True
+                    syslog.syslog(
+                        syslog.LOG_ERR,
+                        f"FFmpeg for recording {recording_id} overran its deadline "
+                        f"({elapsed:.1f}s > {max_duration}s), forcing termination",
+                    )
                     break
 
                 for level in level_reader.read_new_levels():
@@ -509,36 +666,29 @@ class Speech2TextService(ServiceInterface):
 
                 time.sleep(RECORDING_POLL_SECONDS)
 
+            if self._is_cancelled(recording_info):
+                syslog.syslog(
+                    syslog.LOG_INFO,
+                    f"Recording {recording_id} was cancelled, terminating FFmpeg without transcribing",
+                )
+                self._terminate_ffmpeg(process, graceful=False)
+                return
+
+            if timed_out:
+                self._terminate_ffmpeg(process, graceful=False)
+                self._emit_threadsafe(
+                    self.RecordingError,
+                    recording_id,
+                    "Recording timed out: the audio capture process stopped responding",
+                )
+                return
+
             if recording_info.get("stop_requested", False):
                 syslog.syslog(
                     syslog.LOG_INFO,
                     f"Stop requested for recording {recording_id}, terminating FFmpeg process",
                 )
-                try:
-                    syslog.syslog(syslog.LOG_INFO, "Sending 'q' to FFmpeg stdin for graceful exit")
-                    try:
-                        process.stdin.write("q\n")
-                        process.stdin.flush()
-                        process.stdin.close()
-                        process.wait(timeout=2.0)
-                        syslog.syslog(syslog.LOG_INFO, "FFmpeg terminated gracefully with 'q' command")
-                    except (subprocess.TimeoutExpired, BrokenPipeError, OSError):
-                        syslog.syslog(syslog.LOG_WARNING, "'q' command failed, trying SIGINT")
-                        process.send_signal(signal.SIGINT)
-                        try:
-                            process.wait(timeout=2.0)
-                            syslog.syslog(syslog.LOG_INFO, "FFmpeg terminated with SIGINT")
-                        except subprocess.TimeoutExpired:
-                            syslog.syslog(syslog.LOG_WARNING, "SIGINT timeout, force killing")
-                            process.kill()
-                            process.wait()
-                except Exception as e:
-                    syslog.syslog(syslog.LOG_ERR, f"Error stopping recording process: {e}")
-                    try:
-                        process.kill()
-                        process.wait()
-                    except Exception:
-                        pass
+                self._terminate_ffmpeg(process, graceful=True)
 
             process.wait()
             syslog.syslog(
@@ -546,28 +696,35 @@ class Speech2TextService(ServiceInterface):
                 f"FFmpeg process finished with return code: {process.returncode}",
             )
 
-            # Capture any stderr output from FFmpeg (safely)
-            try:
-                if process.stderr and not process.stderr.closed:
-                    stderr_output = process.stderr.read()
-                    if stderr_output:
-                        syslog.syslog(syslog.LOG_INFO, f"FFmpeg stderr output: {stderr_output}")
-            except (ValueError, OSError) as e:
-                syslog.syslog(syslog.LOG_DEBUG, f"Could not read stderr (process terminated): {e}")
+            stderr_output = self._read_stderr(stderr_file)
+            if stderr_output:
+                syslog.syslog(syslog.LOG_INFO, f"FFmpeg stderr output: {stderr_output}")
 
-            time.sleep(0.3)
+            time.sleep(FFMPEG_FLUSH_SETTLE_SECONDS)
+
+            # A cancel arriving while ffmpeg was shutting down would otherwise
+            # fall through to validation, find the audio file already unlinked by
+            # the cleanup, and emit a RecordingError roughly 1.5s later. If a new
+            # recording had started by then, the extension attributed that error
+            # to it and the new recording was orphaned with the microphone live.
+            if self._is_cancelled(recording_info):
+                syslog.syslog(
+                    syslog.LOG_INFO,
+                    f"Recording {recording_id} cancelled after capture, skipping validation",
+                )
+                return
 
             # Check if we have valid audio with retry logic for short recordings
             audio_valid = False
             syslog.syslog(syslog.LOG_INFO, f"*** Checking audio file: {audio_file}")
-            for attempt in range(5):
+            for attempt in range(AUDIO_VALIDATION_ATTEMPTS):
                 if os.path.exists(audio_file):
                     file_size = os.path.getsize(audio_file)
                     syslog.syslog(
                         syslog.LOG_INFO,
                         f"Attempt {attempt + 1}: File exists, size: {file_size} bytes",
                     )
-                    if file_size > 100:
+                    if file_size > MIN_AUDIO_FILE_BYTES:
                         audio_valid = True
                         syslog.syslog(
                             syslog.LOG_INFO,
@@ -583,8 +740,8 @@ class Speech2TextService(ServiceInterface):
                         syslog.LOG_WARNING,
                         f"Attempt {attempt + 1}: File doesn't exist yet",
                     )
-                if attempt < 4:
-                    time.sleep(0.2)
+                if attempt < AUDIO_VALIDATION_ATTEMPTS - 1:
+                    time.sleep(AUDIO_VALIDATION_RETRY_SECONDS)
 
             if audio_valid:
                 recording_info["status"] = "recorded"
@@ -605,9 +762,27 @@ class Speech2TextService(ServiceInterface):
                 )
 
         except Exception as e:
-            recording_info["status"] = "failed"
-            self._emit_threadsafe(self.RecordingError, recording_id, str(e))
+            # A cancelled recording is not a failure worth reporting: the
+            # extension has already moved on and a late error would be attributed
+            # to whatever recording is current by then.
+            if self._is_cancelled(recording_info):
+                syslog.syslog(
+                    syslog.LOG_INFO,
+                    f"Suppressing error for cancelled recording {recording_id}: {e}",
+                )
+            else:
+                recording_info["status"] = "failed"
+                self._emit_threadsafe(self.RecordingError, recording_id, str(e))
         finally:
+            # The stderr temp file is normally closed by _cleanup_recording, but
+            # a cancel removes the active_recordings entry first, so close it here
+            # too rather than leaking the descriptor.
+            stderr_file = recording_info.get("stderr_file")
+            if stderr_file:
+                try:
+                    stderr_file.close()
+                except Exception:
+                    pass
             self._cleanup_recording(recording_id)
 
     def _transcribe_audio(self, recording_id):
@@ -626,8 +801,18 @@ class Speech2TextService(ServiceInterface):
 
             # Detect silent recordings early to avoid confusing empty transcriptions.
             rms = self._wav_rms_normalized(audio_file)
+            if rms is None:
+                recording_info["status"] = "failed"
+                self._emit_threadsafe(
+                    self.RecordingError,
+                    recording_id,
+                    "Could not read the recorded audio file. It may be truncated or in an "
+                    "unexpected format; check the service log for details.",
+                )
+                return
+
             syslog.syslog(syslog.LOG_INFO, f"Audio RMS (normalized): {rms:.6f}")
-            if rms < 0.001:
+            if rms < SILENCE_RMS_THRESHOLD:
                 recording_info["status"] = "failed"
                 self._emit_threadsafe(
                     self.RecordingError,
@@ -640,10 +825,14 @@ class Speech2TextService(ServiceInterface):
             syslog.syslog(syslog.LOG_INFO, f"Starting transcription for recording {recording_id}")
             started = time.time()
 
-            model = self._load_whisper_model()
-            # fp16 is only meaningful/beneficial on GPU; keep it off for CPU.
-            use_fp16 = self.whisper_device == "gpu"
-            result = model.transcribe(audio_file, fp16=use_fp16)
+            # Held across transcribe: openai-whisper installs kv-cache hooks on
+            # the model instance per decode, so two threads decoding on one model
+            # corrupt each other's output.
+            with self._model_lock:
+                model = self._load_whisper_model()
+                # fp16 is only meaningful/beneficial on GPU; keep it off for CPU.
+                use_fp16 = self.whisper_device == "gpu"
+                result = model.transcribe(audio_file, fp16=use_fp16)
             text = result["text"].strip()
 
             if not text:
@@ -670,10 +859,7 @@ class Speech2TextService(ServiceInterface):
             preview_mode = recording_info.get("preview_mode", False)
 
             if not preview_mode:
-                if self._type_text(text):
-                    self._emit_threadsafe(self.TextTyped, text, True)
-                else:
-                    self._emit_threadsafe(self.TextTyped, text, False)
+                self._emit_threadsafe(self.TextTyped, text, self._type_text(text))
 
             if copy_to_clipboard:
                 self._copy_to_clipboard(text)
@@ -697,19 +883,27 @@ class Speech2TextService(ServiceInterface):
         try:
             validated_model, validated_device = self._validate_whisper_config(model, device)
 
-            changed = (
-                validated_model != self.whisper_model_name
-                or validated_device != self.whisper_device
-            )
-            self.whisper_model_name = validated_model
-            self.whisper_device = validated_device
+            # Under the model lock: without it a worker already inside
+            # whisper.load_model finishes afterwards and assigns the model it
+            # loaded for the OLD configuration, so the service would keep
+            # transcribing with the previous model while reporting the new one.
+            # _load_whisper_model compares the loaded key against the wanted one,
+            # and taking the lock here makes that comparison reliable.
+            with self._model_lock:
+                changed = (
+                    validated_model != self.whisper_model_name
+                    or validated_device != self.whisper_device
+                )
+                self.whisper_model_name = validated_model
+                self.whisper_device = validated_device
 
-            if changed:
-                # Force reload on next transcription.
-                self.whisper_model = None
-                # Dependencies are device-dependent.
-                self.dependencies_checked = False
-                self.missing_deps = []
+                if changed:
+                    # Force reload on next transcription.
+                    self.whisper_model = None
+                    self._loaded_model_key = None
+                    # Dependencies are device-dependent.
+                    self.dependencies_checked = False
+                    self.missing_deps = []
 
             syslog.syslog(
                 syslog.LOG_INFO,
@@ -728,8 +922,22 @@ class Speech2TextService(ServiceInterface):
             if not deps_ok:
                 raise Exception(f"Missing dependencies: {', '.join(missing)}")
 
+            # One capture at a time: two would mean two ffmpeg processes on the
+            # same microphone, and the extension tracks a single recording id.
+            # A previous recording that is still transcribing is fine; the model
+            # lock queues the transcriptions.
+            busy = [
+                r
+                for r in self.active_recordings.values()
+                if r.get("status") in ("starting", "recording")
+            ]
+            if busy:
+                raise Exception(
+                    "A recording is already in progress. Stop or cancel it before starting another."
+                )
+
             recording_id = str(uuid.uuid4())
-            duration = min(max(1, int(duration)), 300)  # 1s to 5min
+            duration = min(max(MIN_RECORDING_DURATION, int(duration)), MAX_RECORDING_DURATION)
 
             self.active_recordings[recording_id] = {
                 "id": recording_id,
@@ -762,14 +970,12 @@ class Speech2TextService(ServiceInterface):
             if not recording_info:
                 return False
 
+            # Only raise the flag. The recording worker owns process termination
+            # so it can honour MIN_RECORDING_TIME first. Sending SIGINT here made
+            # ffmpeg exit within a few hundred milliseconds, which meant the
+            # minimum-duration logic never ran and a quick tap of the shortcut
+            # produced a clipped file that failed as "no speech detected".
             recording_info["stop_requested"] = True
-
-            process = recording_info.get("process")
-            if process and process.poll() is None:
-                try:
-                    process.send_signal(signal.SIGINT)
-                except Exception:
-                    pass
 
             return True
 
@@ -880,21 +1086,9 @@ class Speech2TextService(ServiceInterface):
 
     def shutdown(self):
         """Attempt graceful shutdown of active recordings."""
-        for recording_id, recording_info in list(self.active_recordings.items()):
-            process = recording_info.get("process")
-            if process and process.poll() is None:
-                try:
-                    print(f"Terminating recording process {process.pid}")
-                    process.send_signal(signal.SIGINT)
-                    time.sleep(0.2)
-                    if process.poll() is None:
-                        process.terminate()
-                        time.sleep(0.2)
-                    if process.poll() is None:
-                        process.kill()
-                except Exception as e:
-                    print(f"Error terminating process: {e}")
-
+        # _cleanup_recording stops ffmpeg through _terminate_ffmpeg's escalation
+        # and removes the audio file, so just delegate to it here.
+        for recording_id in list(self.active_recordings.keys()):
             self._cleanup_recording(recording_id)
 
 

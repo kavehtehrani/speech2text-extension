@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  extension:
+    name: Extension (syntax / schema / D-Bus interface)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      # node cannot run the extension without GNOME Shell, but it can parse it,
+      # which catches syntax errors that would otherwise only show up as an
+      # extension that silently fails to load.
+      - name: Syntax-check every module
+        run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Install GLib tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libglib2.0-bin
+
+      - name: Compile the GSettings schema
+        run: glib-compile-schemas --strict --dry-run src/schemas
+
+      - name: Check the D-Bus interface definitions agree
+        run: python3 .github/scripts/check_dbus_interface.py
+
+  service:
+    name: Service (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # ffmpeg lets the level-reader test record for real.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+
+      # The real dbus-fast, so importing service.py and building its D-Bus
+      # interface is tested on every Python version. torch and whisper are left
+      # out on purpose: the tests must not need them.
+      - name: Install test dependencies
+        run: python -m pip install pytest==9.0.2 -c service/constraints.txt dbus-fast
+
+      - name: Byte-compile the service
+        run: python -m compileall -q service/src/gnome_speech2text_service
+
+      - name: Run tests
+        working-directory: service
+        run: python -m pytest tests -q
+
+      - name: Check dependency pins stay in sync
+        run: python .github/scripts/check_pins.py
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y shellcheck
+
+      - name: Syntax check
+        run: |
+          bash -n service/install-service.sh
+          bash -n debug-crash.sh
+
+      - name: shellcheck
+        run: shellcheck --severity=warning service/install-service.sh debug-crash.sh

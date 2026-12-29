@@ -2,6 +2,27 @@
 
 set -e
 
+# Python versions the pinned dependencies publish wheels for (torch 2.16.0 and
+# dbus-fast 5.2.0 both cover 3.11 to 3.15). Newer versions are tried, with a warning.
+MIN_PYTHON="3.11"
+MAX_TESTED_PYTHON="3.15"
+SUPPORTED_PYTHON_RANGE="${MIN_PYTHON} to ${MAX_TESTED_PYTHON}"
+# Oldest service release that runs on the dependencies below (older ones import
+# dbus-next, which this installer no longer installs).
+MIN_SERVICE_VERSION="1.3.0"
+
+# Exact dependency pins for the service virtualenv. The service package itself is
+# installed with --no-deps, so this list is what users actually get. Keep it in
+# sync with service/constraints.txt and service/pyproject.toml (CI checks this).
+SERVICE_PINS="$(cat <<'PINS'
+# BEGIN speech2text-service-pins
+dbus-fast==5.2.0
+openai-whisper==20250625
+torch==2.16.0
+# END speech2text-service-pins
+PINS
+)"
+
 # Parse command line arguments
 INSTALL_MODE=""
 FORCE_MODE=false
@@ -50,7 +71,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --service-version)
             if [[ -z "${2:-}" ]]; then
-                echo "Error: --service-version requires a value (e.g. --service-version 1.2.0)"
+                echo "Error: --service-version requires a value (e.g. --service-version $MIN_SERVICE_VERSION)"
                 exit 1
             fi
             SERVICE_VERSION="$2"
@@ -67,7 +88,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --pypi            Force installation from PyPI"
             echo "  --gpu             Install GPU-enabled ML dependencies (CUDA/accelerator support)"
             echo "  --whisper-model <name>  Record selected Whisper model (for UI display; does not affect deps)"
-            echo "  --service-version <version>  Specify exact service package version to install from PyPI (e.g. 1.2.0)"
+            echo "  --service-version <version>  Specify exact service package version to install from PyPI (e.g. $MIN_SERVICE_VERSION)"
             echo "  --non-interactive Run without user prompts (auto-accept defaults)"
             echo "  --help            Show this help message"
             echo ""
@@ -165,9 +186,8 @@ select_python() {
         candidates+=("$override")
     fi
 
-    # Prefer versions that are most likely to have compatible wheels (Torch/Whisper)
-    # Prefer 3.12 first as it tends to have the most compatible ML wheels across distros.
-    candidates+=("python3.12" "python3.13" "python3.11" "python3.10" "python3.9" "python3.8" "python3")
+    # Specific versions in the tested range first, then whatever python3 is.
+    candidates+=("python3.12" "python3.13" "python3.14" "python3.15" "python3.11" "python3")
 
     local checked_any=false
     local last_problem=""
@@ -195,22 +215,11 @@ select_python() {
             continue
         fi
 
-        # Minimum supported for this project
-        if ! version_ge "$v" "3.8"; then
-            last_problem="Python $v detected at $py. Python 3.8+ is required."
+        if ! version_ge "$v" "$MIN_PYTHON"; then
+            last_problem="Python $v detected at $py. Python $MIN_PYTHON or newer is required."
             if [ -n "$override" ] && [ "$c" = "$override" ]; then
                 error_exit "$last_problem"
             fi
-            continue
-        fi
-
-        # Fail-fast on 3.14+ due to likely Torch/Whisper incompatibilities
-        if version_ge "$v" "3.14"; then
-            last_problem="Python $v detected at $py, which is not supported yet."
-            if [ -n "$override" ] && [ "$c" = "$override" ]; then
-                error_exit "$last_problem"$'\n\n'"Please install a supported Python (recommended: 3.12 or 3.13) and re-run with:"$'\n'"  $0 --python python3.12"
-            fi
-            # If this is an auto candidate, skip and try older versions
             continue
         fi
 
@@ -223,17 +232,23 @@ select_python() {
             continue
         fi
 
+        # Newer than anything tested: allowed, since the dependency install fails
+        # clearly if wheels are missing, but say so up front.
+        if ! version_ge "$MAX_TESTED_PYTHON" "$v"; then
+            print_warning "Python $v is newer than the tested range ($SUPPORTED_PYTHON_RANGE). If installing dependencies fails, install an older Python and re-run with --python python$MAX_TESTED_PYTHON."
+        fi
+
         PYTHON="$py"
         PYTHON_VERSION="$v"
         return 0
     done
 
     if [ "$checked_any" = false ]; then
-        error_exit "No usable Python interpreter found on PATH."$'\n\n'"Please install Python 3.8–3.13 and re-run with:"$'\n'"  $0 --python python3.12"
+        error_exit "No usable Python interpreter found on PATH."$'\n\n'"Please install Python $SUPPORTED_PYTHON_RANGE and re-run with:"$'\n'"  $0 --python python$MAX_TESTED_PYTHON"
     fi
 
     # If we checked at least one and none worked, provide a consolidated message
-    error_exit "Could not find a compatible Python interpreter."$'\n'"Last problem: $last_problem"$'\n\n'"Please install Python 3.8–3.13 (recommended: 3.12/3.13) and re-run with:"$'\n'"  $0 --python python3.12"
+    error_exit "Could not find a compatible Python interpreter."$'\n'"Last problem: $last_problem"$'\n\n'"Please install Python $SUPPORTED_PYTHON_RANGE and re-run with:"$'\n'"  $0 --python python$MAX_TESTED_PYTHON"
 }
 
 # Helper function for interactive prompts
@@ -292,6 +307,12 @@ print_status "Installing Speech2Text D-Bus Service"
 # Detect installation mode early
 detect_install_mode
 
+# Fail before downloading anything if the requested service release predates
+# the dependencies this installer sets up.
+if [ -n "$SERVICE_VERSION" ] && ! version_ge "$SERVICE_VERSION" "$MIN_SERVICE_VERSION"; then
+    error_exit "Service version $SERVICE_VERSION is too old for this installer (needs $MIN_SERVICE_VERSION or newer)."$'\n'"Re-run with --service-version $MIN_SERVICE_VERSION, or leave the flag out to get the latest."
+fi
+
 # Select Python interpreter early (distro-agnostic)
 print_status "Selecting Python interpreter..."
 select_python
@@ -302,12 +323,11 @@ check_system_dependencies() {
     local missing_deps=()
     local missing_python_version=false
 
-    # Check for Python 3.8+
     if [ -z "${PYTHON:-}" ]; then
         print_error "No Python interpreter selected."
-        missing_deps+=("python (3.8–3.13)")
-    elif ! version_ge "$PYTHON_VERSION" "3.8"; then
-        print_warning "Python $PYTHON_VERSION detected. Python 3.8+ is required"
+        missing_deps+=("python ($SUPPORTED_PYTHON_RANGE)")
+    elif ! version_ge "$PYTHON_VERSION" "$MIN_PYTHON"; then
+        print_warning "Python $PYTHON_VERSION detected. Python $MIN_PYTHON or newer is required"
         missing_python_version=true
     else
         print_status "Python $PYTHON_VERSION (compatible)"
@@ -362,7 +382,7 @@ check_system_dependencies() {
         fi
     fi
 
-    # Note: D-Bus bindings are provided by the service venv via dbus-next (pure Python),
+    # Note: D-Bus bindings are provided by the service venv via dbus-fast,
     # so we intentionally do NOT require system-provided dbus-python / PyGObject here.
 
     # If there are missing dependencies, provide guidance
@@ -434,36 +454,40 @@ print_status "Installing Python dependencies..."
 # Install ML dependencies first, then install service package with --no-deps.
 # This lets us force CPU-only torch wheels by default (so pip won't pull NVIDIA/CUDA packages).
 install_ml_dependencies() {
+    # Every install below is constrained to the exact pins at the top of this script.
+    local constraints_file="$VENV_DIR/speech2text-constraints.txt"
+    printf '%s\n' "$SERVICE_PINS" > "$constraints_file"
+    local wheel_hint="If no wheels exist for Python $PYTHON_VERSION, re-run with --python python$MAX_TESTED_PYTHON (supported: $SUPPORTED_PYTHON_RANGE)."
+
     if [ "$GPU_MODE" = true ]; then
         print_status "Installing ML dependencies (GPU mode)..."
         echo -e "${YELLOW}Note:${NC} GPU mode requires a working accelerator stack (typically NVIDIA CUDA on Linux)."
         "$VENV_DIR/bin/python" -m pip install --upgrade \
             --index-url "https://pypi.org/simple" \
-            "dbus-next>=0.2.3" \
-            "openai-whisper>=20231117" \
-            "torch>=1.13.0" \
-            "torchaudio>=0.13.0" \
-            || error_exit "Failed to install GPU ML dependencies"
+            -c "$constraints_file" \
+            dbus-fast openai-whisper torch \
+            || error_exit "Failed to install GPU ML dependencies. $wheel_hint"
     else
         print_status "Installing ML dependencies (CPU-only mode)..."
         # IMPORTANT:
-        # Install CPU-only torch/torchaudio FIRST. If we install openai-whisper first,
+        # Install CPU-only torch FIRST. If we install openai-whisper first,
         # pip may pull a CUDA-enabled torch wheel from PyPI and install nvidia-*-cu12 packages.
+        # The pin matches the CPU index's "+cpu" build of the same version.
         "$VENV_DIR/bin/python" -m pip install --upgrade \
             --index-url "https://download.pytorch.org/whl/cpu" \
             --extra-index-url "https://pypi.org/simple" \
-            "torch>=1.13.0" \
-            "torchaudio>=0.13.0" \
-            || error_exit "Failed to install CPU-only torch/torchaudio"
+            -c "$constraints_file" \
+            torch \
+            || error_exit "Failed to install CPU-only torch. $wheel_hint"
 
         # Now install remaining deps from PyPI. With CPU torch already installed,
         # openai-whisper should not pull CUDA-enabled torch wheels.
         "$VENV_DIR/bin/python" -m pip install --upgrade \
             --index-url "https://pypi.org/simple" \
             --upgrade-strategy only-if-needed \
-            "dbus-next>=0.2.3" \
-            "openai-whisper>=20231117" \
-            || error_exit "Failed to install base dependencies"
+            -c "$constraints_file" \
+            dbus-fast openai-whisper \
+            || error_exit "Failed to install base dependencies. $wheel_hint"
     fi
 }
 
@@ -492,13 +516,13 @@ install_service_package() {
                 print_status "Installing exact version: $REQUIRED_SERVICE_VERSION"
                 PIP_SPEC="speech2text-extension-service==$REQUIRED_SERVICE_VERSION"
             else
-                REQUIRED_SERVICE_VERSION="1.2.0"
-                print_status "Using default minimum version: $REQUIRED_SERVICE_VERSION"
+                REQUIRED_SERVICE_VERSION="$MIN_SERVICE_VERSION"
+                print_status "Using minimum version: $REQUIRED_SERVICE_VERSION"
                 PIP_SPEC="speech2text-extension-service>=$REQUIRED_SERVICE_VERSION"
             fi
             
             # Try PyPI installation with fallback
-            # Require the service version that includes dbus-next (no dbus-python/PyGObject build deps).
+            # Require a service version built for the dependencies pinned above (dbus-fast).
             if "$VENV_DIR/bin/pip" install --upgrade --no-deps --index-url "https://pypi.org/simple" "$PIP_SPEC"; then
                 echo "✅ Installed from PyPI: https://pypi.org/project/speech2text-extension-service/"
             else

@@ -42,10 +42,10 @@ See [Service Installation](#Service-Installation) below.
 
 ### System Dependencies
 
-- **GNOME Shell 46 or later** (tested up to GNOME 49)
-- **Python 3.8–3.13** (Python 3.14+ not supported yet due to ML dependency compatibility)
+- **GNOME Shell 46 or later** (supports 46 through 51)
+- **Python 3.11 to 3.15** for the service
 - **python3-venv** (for virtual environment creation)
-- **D-Bus Python library** is installed inside the service virtualenv (`dbus-next`; no system `python3-dbus` / `python3-gi` required)
+- **D-Bus Python library** is installed inside the service virtualenv (`dbus-fast`; no system `python3-dbus` / `python3-gi` required)
 - **FFmpeg** (for audio recording)
 - **xdotool** (for text insertion on X11 only)
 - **Clipboard tools**: xclip/xsel (X11) or wl-clipboard (Wayland)
@@ -61,9 +61,11 @@ If you are missing any of the required dependencies the installation script will
 [![Download from GNOME Extensions](https://img.shields.io/badge/Download%20from-GNOME%20Extensions-blue)](https://extensions.gnome.org/extension/8238/speech2text-extension/)
 
 1. Visit [GNOME Extensions](https://extensions.gnome.org/extension/8238/speech2text-extension/) and click "Install"
-2. The extension will automatically detect required system packages and let you know what you will need to install
-3. Follow the setup dialog to install the required D-Bus service (automatically downloads from PyPI)
-4. Restart GNOME Shell to complete the installation
+2. Install the D-Bus service separately, using the command in [Service Installation](#2--service-installation) below.
+   GNOME's rules do not allow an extension to download and run code, so it cannot install the service for you.
+3. Restart GNOME Shell to complete the installation
+
+Until the service is installed, using the extension opens a setup dialog that reports what it found and links here.
 
 ### Manual Installation
 
@@ -93,7 +95,7 @@ make install
 The D-Bus service has to be manually installed per GNOME's guidelines. For most people, the 'base' model and 'cpu' processing is sufficient and most compatible across platforms.
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/kavehtehrani/speech2text-extension/refs/heads/main/service/install-service.sh | bash -s -- --pypi --non-interactive --service-version 1.2.0 --whisper-model base
+curl -sSL https://raw.githubusercontent.com/kavehtehrani/speech2text-extension/refs/heads/main/service/install-service.sh | bash -s -- --pypi --non-interactive --service-version 1.3.0 --whisper-model base
 ```
 
 #### Whisper model & CPU/GPU settings
@@ -111,18 +113,17 @@ Important: switching CPU/GPU will require reinstalling the background service so
 For instance if you wanted to run the whisper model 'medium' and use 'gpu' processing, then install the service with:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/kavehtehrani/speech2text-extension/refs/heads/main/service/install-service.sh | bash -s -- --pypi --non-interactive --service-version 1.2.0 --gpu --whisper-model medium
+curl -sSL https://raw.githubusercontent.com/kavehtehrani/speech2text-extension/refs/heads/main/service/install-service.sh | bash -s -- --pypi --non-interactive --service-version 1.3.0 --gpu --whisper-model medium
 ```
 
 Notes about installers and distributions:
 
 - This repository includes `service/install-service.sh`, a distro-agnostic service installer that only verifies system
   dependencies and installs the Python D-Bus service into `~/.local/share/speech2text-extension-service`.
-- You must install system packages yourself using your distro’s package manager. The setup dialog will list any missing
-  packages.
-  - Note: the setup dialog’s **Automatic Install** uses `--pypi` (PyPI). If you are developing locally from a git clone,
-    use `./service/install-service.sh --local` instead.
-  - Note: the installer supports **GPU mode** via `--gpu`.
+- You must install system packages yourself using your distro’s package manager. The installer checks for them and
+  tells you which are missing.
+  - If you are developing locally from a git clone, use `./service/install-service.sh --local` instead of `--pypi`.
+  - The installer supports **GPU mode** via `--gpu`.
 
 The service is available as a Python package on
 PyPI: [speech2text-extension-service](https://pypi.org/project/speech2text-extension-service/)
@@ -132,9 +133,8 @@ PyPI: [speech2text-extension-service](https://pypi.org/project/speech2text-exten
 Older versions of the service installer could pull GPU-related _pip packages_ (e.g. `nvidia-*`) into the service’s
 virtual environment. New versions default to **CPU-only** PyTorch wheels unless you explicitly choose GPU mode.
 
-If you are using **CPU mode** and want to remove legacy GPU-related pip packages, simply re-run the installer
-(from the setup dialog or manually). The installer rebuilds the service virtual environment from scratch, so it will
-remove any old GPU-related pip packages from the service venv automatically.
+If you are using **CPU mode** and want to remove legacy GPU-related pip packages, simply re-run the installer. It
+rebuilds the service virtual environment from scratch, so old GPU-related pip packages are removed automatically.
 
 ## Usage
 
@@ -255,6 +255,6 @@ Please include:
 - Operating system and version (`lsb_release -a`)
 - Session type (`echo $XDG_SESSION_TYPE`)
 - Extension logs (`journalctl /usr/bin/gnome-shell | grep speech2text`)
-- Service logs (`journalctl --user -u speech2text-service`)
+- Service logs (`journalctl --user -t speech2text-extension-service`)
 - **For crashes**: Run `./debug-crash.sh` and include the generated report
 - Steps to reproduce the issue
