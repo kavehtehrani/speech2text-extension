@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "speech2text-extension-service"
-version = "1.2.0"
+# Read from gnome_speech2text_service.__version__, the one place to bump it.
+dynamic = ["version"]
 description = "D-Bus service providing speech-to-text functionality for GNOME Shell"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -27,21 +28,21 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Desktop Environment :: Gnome",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.11"
+# Exact pins; must match constraints.txt and install-service.sh (CI checks this).
 dependencies = [
-    "dbus-next>=0.2.3",
-    "openai-whisper>=20231117",
-    "torch>=1.13.0",
-    "torchaudio>=0.13.0",
+    "dbus-fast==5.2.0",
+    "openai-whisper==20250625",
+    "torch==2.16.0",
 ]
 
 [project.optional-dependencies]
@@ -62,6 +63,9 @@ speech2text-extension-service = "gnome_speech2text_service.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "gnome_speech2text_service.__version__"}
 
 [tool.setuptools.package-data]
 gnome_speech2text_service = ["../data/*"]

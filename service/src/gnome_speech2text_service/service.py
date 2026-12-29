@@ -17,8 +17,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 import whisper
-from dbus_next.aio import MessageBus
-from dbus_next.service import ServiceInterface, method, signal as dbus_signal
+from dbus_fast.aio import MessageBus
+from dbus_fast.service import ServiceInterface, method, signal as dbus_signal
 
 from .audio_level import FULL_SCALE, LiveLevelReader, sum_of_squares
 
@@ -43,7 +43,7 @@ def _get_cpu_thread_count() -> int:
 
 
 if TYPE_CHECKING:
-    # dbus-next uses D-Bus type signature strings in annotations like: param: 's' -> 'b'
+    # dbus-fast uses D-Bus type signature strings in annotations like: param: 's' -> 'b'
     # Static type checkers may flag these as undefined forward references; define them for typing only.
     class i: ...
     class b: ...
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 
 class Speech2TextService(ServiceInterface):
-    """D-Bus service for speech-to-text functionality (dbus-next/asyncio)."""
+    """D-Bus service for speech-to-text functionality (dbus-fast/asyncio)."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         super().__init__(INTERFACE_NAME)

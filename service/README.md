@@ -176,7 +176,7 @@ Signals:
 
 ## Requirements
 
-- **Python**: 3.8–3.13 (Python 3.14+ not supported yet)
+- **Python**: 3.11 to 3.15
 - **System**: Linux with D-Bus support
 - **Desktop**: GNOME Shell (tested on GNOME 46+)
 

@@ -1,4 +1,6 @@
-openai-whisper>=20231117
-dbus-next>=0.2.3
-torch>=1.13.0
-torchaudio>=0.13.0 
+# Exact versions live in constraints.txt.
+# Install with: pip install -r requirements.txt
+-c constraints.txt
+dbus-fast
+openai-whisper
+torch
