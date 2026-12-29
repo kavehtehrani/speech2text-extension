@@ -126,10 +126,14 @@ def test_start_recording_refuses_a_second_capture(recorder):
 
 
 def test_start_recording_allowed_while_previous_transcribes(recorder):
+    # Called directly, dbus-fast's @method wrapper discards the return value,
+    # so check the effects rather than the returned id.
     recorder.active_recordings["old"] = {"status": "transcribing"}
-    recording_id = recorder.StartRecording(10, False, False)
+    recorder.StartRecording(10, False, False)
     assert recorder.emitted == []
-    assert recording_id in recorder.active_recordings
+    new = [rid for rid in recorder.active_recordings if rid != "old"]
+    assert len(new) == 1
+    assert recorder.active_recordings[new[0]]["status"] == "starting"
     assert len(_FakeThread.started) == 1
 
 
